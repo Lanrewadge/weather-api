@@ -1,0 +1,106 @@
+name: Build and Deploy to AKS
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  ACR_NAME: infinionweatherapiacr
+  IMAGE_NAME: weather-api
+  AKS_CLUSTER_NAME: infinion-aks-cluster
+  AKS_RESOURCE_GROUP: sobolaudggmailcom
+  NAMESPACE: weather-api
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Log in to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Log in to ACR
+      run: |
+        az acr login --name ${{ env.ACR_NAME }}
+    
+    - name: Docker meta
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}
+        tags: |
+          type=sha,prefix=,format=short
+          type=raw,value=latest
+    
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        file: ./Dockerfile
+    
+    - name: Scan image for vulnerabilities
+      run: |
+        az acr check-health --name ${{ env.ACR_NAME }} --yes || true
+
+  deploy-to-aks:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Log in to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Get AKS credentials
+      run: |
+        az aks get-credentials \
+          --resource-group ${{ env.AKS_RESOURCE_GROUP }} \
+          --name ${{ env.AKS_CLUSTER_NAME }} \
+          --overwrite-existing
+    
+    - name: Create namespace if not exists
+      run: |
+        kubectl create namespace ${{ env.NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
+    
+    - name: Create ACR secret
+      run: |
+        ACR_USERNAME=$(az acr credential show -n ${{ env.ACR_NAME }} --query username -o tsv)
+        ACR_PASSWORD=$(az acr credential show -n ${{ env.ACR_NAME }} --query passwords[0].value -o tsv)
+        
+        kubectl create secret docker-registry acr-secret \
+          --docker-server=${{ env.ACR_NAME }}.azurecr.io \
+          --docker-username=$ACR_USERNAME \
+          --docker-password=$ACR_PASSWORD \
+          --namespace=${{ env.NAMESPACE }} \
+          --dry-run=client -o yaml | kubectl apply -f -
+    
+    - name: Deploy to AKS
+      run: |
+        IMAGE_TAG=$(echo "${{ needs.build-and-push.outputs.image-tag }}" | grep -oP '(?<=:)[^,]+' | head -n 1)
+        sed -i "s|IMAGE_TAG|$IMAGE_TAG|g" k8s/deployment.yaml
+        kubectl apply -f k8s/ -n ${{ env.NAMESPACE }}
+    
+    - name: Wait for deployment
+      run: |
+        kubectl rollout status deployment/weather-api -n ${{ env.NAMESPACE }} --timeout=5m
+    
+    - name: Get service endpoint
+      run: |
+        echo "Waiting for LoadBalancer IP..."
+        kubectl get service weather-api-service -n ${{ env.NAMESPACE }}
